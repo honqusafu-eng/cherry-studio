@@ -644,8 +644,10 @@ export class AgentTaskService {
       .filter((message) => message.role === 'assistant')
       .flatMap((message) => message.data.parts ?? [])
       .flatMap((part): AgentTaskRunProcessStep[] => {
-        if (part.type === 'text')
-          return part.text.trim() ? [{ kind: 'text', text: truncate(part.text.trim(), 400) }] : []
+        if (part.type === 'text') {
+          const text = part.text.trim()
+          return text ? [{ kind: 'text', text }] : []
+        }
         if (!isToolUIPart(part)) return []
         const input = part.input === undefined ? null : truncate(JSON.stringify(part.input), 160)
         return [{ kind: 'tool', name: getToolName(part), input, failed: part.state === 'output-error' }]
@@ -781,12 +783,7 @@ export class AgentTaskService {
 
   private toTaskRunLogEntity(run: AgentTaskRunRecord): TaskRunLogEntity {
     // Live cancel and startup recovery both end a cancel-requested run as cancelled, so show that early.
-    // Queued runs are already in flight and show as running.
-    const status: TaskRunLogEntity['status'] = run.cancelRequested
-      ? 'cancelled'
-      : run.status === 'queued'
-        ? 'running'
-        : run.status
+    const status = run.cancelRequested ? 'cancelled' : run.status
     const endMs = run.cancelRequested ? run.cancelRequestedAt : run.finishedAt
     const durationMs = run.startedAt !== null && endMs !== null ? Math.max(0, endMs - run.startedAt) : null
     const settledWithoutResult = status === 'failed' || status === 'interrupted' || status === 'cancelled'

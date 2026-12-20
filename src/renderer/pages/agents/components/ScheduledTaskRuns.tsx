@@ -1,6 +1,6 @@
 import * as RovingFocusGroup from '@radix-ui/react-roving-focus'
 import type { TFunction } from 'i18next'
-import { CircleCheck, CircleDashed, CircleStop, CircleX, type LucideIcon, LoaderCircle } from 'lucide-react'
+import { CircleCheck, CircleDashed, CircleStop, CircleX, Clock3, type LucideIcon, LoaderCircle } from 'lucide-react'
 import { type ReactNode, useCallback, useEffect, useReducer, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -18,7 +18,7 @@ import { formatTaskCardTime, TASK_RUN_STATUS_KEYS } from '@renderer/components/S
 import { useQuery } from '@renderer/data/hooks/useDataApi'
 import { cn } from '@renderer/utils/style'
 import type { AgentTaskRunListItem, ScheduledTaskListItem } from '@shared/data/api/schemas/agents'
-import { AGENT_TASK_RUN_COALESCED_REASON } from '@shared/data/api/schemas/agentTaskRuns'
+import { AGENT_TASK_RUN_COALESCED_REASON, isActiveAgentTaskRunStatus } from '@shared/data/api/schemas/agentTaskRuns'
 
 type RunTone = 'info' | 'warning' | 'success' | 'error' | 'muted'
 
@@ -62,6 +62,7 @@ function presentRun(
   run: AgentTaskRunListItem,
   t: TFunction
 ): { icon: LucideIcon; tone: RunTone; label: string; elapsed?: string; spin?: boolean } {
+  if (run.status === 'queued') return { icon: Clock3, tone: 'muted', label: t(TASK_RUN_STATUS_KEYS.queued) }
   if (run.status === 'running') {
     const minutes = Math.max(1, Math.round((Date.now() - new Date(run.startedAt).getTime()) / 60_000))
     return {
@@ -99,13 +100,13 @@ function presentRunDetail(run: AgentTaskRunListItem, t: TFunction): string | nul
   return run.result ?? run.error ?? null
 }
 
-/** Where a run's "View in conversation" leads: its report, or the bound conversation it is working from. */
+/** Where a run's "View in conversation" leads: its report, or the active run's bound conversation. */
 export function runConversationId(run: AgentTaskRunListItem, task: ScheduledTaskListItem | undefined) {
   if (run.reportSessionId) return run.reportSessionId
-  return run.status === 'running' && task?.reuseSession ? task.reuseSessionId : null
+  return isActiveAgentTaskRunStatus(run.status) && task?.reuseSession ? task.reuseSessionId : null
 }
 
-/** Re-renders every 30 seconds while `active`, for elapsed-minute labels. */
+/** Re-renders every 30 seconds while `active`, for elapsed-minute and relative-day labels. */
 export function useMinuteTick(active: boolean) {
   const [, tick] = useReducer((value: number) => value + 1, 0)
   useEffect(() => {
@@ -371,26 +372,42 @@ export function TaskRunIndicator({
   )
 }
 
-/** A run's retained steps, for a failed or running run with no conversation to show them. */
 /** Whole days until a time, at least one: retention sweeps once a day, so a due process can linger until then. */
 function daysUntil(time: string): number {
   return Math.max(1, Math.ceil((new Date(time).getTime() - Date.now()) / 86_400_000))
 }
 
+/** A run's retained steps when there is no conversation to show them. */
 export function RunProcessDialog({ run, onClose }: { run: AgentTaskRunListItem | null; onClose: () => void }) {
   const { t } = useTranslation()
-  const running = run?.status === 'running'
+  const active = !!run && isActiveAgentTaskRunStatus(run.status)
   const { data, error, isLoading, refetch } = useQuery('/agent-task-runs/:runId/process', {
     params: { runId: run?.id ?? '' },
     enabled: !!run,
-    swrOptions: { keepPreviousData: false, refreshInterval: running ? 3000 : 0 }
+    swrOptions: { keepPreviousData: false, refreshInterval: active ? 3000 : 0 }
   })
-  const prevRef = useRef<{ id: string; running: boolean } | null>(null)
+  const prevRef = useRef<{ id: string; active: boolean } | null>(null)
   useEffect(() => {
     const prev = prevRef.current
-    if (run && prev && prev.id === run.id && prev.running && !running) void refetch()
-    prevRef.current = run ? { id: run.id, running } : null
-  }, [run, running, refetch])
+    if (run && prev && prev.id === run.id && prev.active && !active) void refetch()
+    prevRef.current = run ? { id: run.id, active } : null
+  }, [run, active, refetch])
+  const closeButtonRef = useRef<HTMLButtonElement>(null)
+  const [taskNameElement, setTaskNameElement] = useState<HTMLSpanElement | null>(null)
+  const [taskNameTruncated, setTaskNameTruncated] = useState(false)
+  const taskName = run?.taskName ?? ''
+  useEffect(() => {
+    if (!taskNameElement || !taskName) {
+      setTaskNameTruncated(false)
+      return
+    }
+    const measure = () => setTaskNameTruncated(taskNameElement.scrollWidth > taskNameElement.clientWidth + 1)
+    measure()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(measure)
+    observer.observe(taskNameElement)
+    return () => observer.disconnect()
+  }, [taskNameElement, taskName])
   const lines: Array<{ text: string; tone?: 'mono' | 'error' }> = []
   if (data) {
     for (const step of data.steps) {
@@ -405,14 +422,32 @@ export function RunProcessDialog({ run, onClose }: { run: AgentTaskRunListItem |
   }
   return (
     <Dialog open={!!run} onOpenChange={(open) => !open && onClose()}>
-      <DialogContent size="lg" className="flex max-h-[calc(100dvh-2rem)] flex-col">
+      <DialogContent
+        size="lg"
+        className="flex max-h-[calc(100dvh-2rem)] flex-col"
+        onOpenAutoFocus={(event) => {
+          event.preventDefault()
+          closeButtonRef.current?.focus()
+        }}>
         <DialogHeader>
           <DialogTitle className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
             {t('scheduledTasks.process.title')}
             {run && (
               <>
                 {' '}
-                <span className="min-w-0 truncate font-normal text-muted-foreground">{run.taskName}</span>{' '}
+                <Tooltip
+                  asChild
+                  content={run.taskName}
+                  isDisabled={!taskNameTruncated}
+                  placement="bottom-start"
+                  className="max-h-60 max-w-md overflow-y-auto wrap-anywhere">
+                  <span
+                    ref={setTaskNameElement}
+                    tabIndex={taskNameTruncated ? 0 : undefined}
+                    className="min-w-0 truncate rounded-sm font-normal text-muted-foreground">
+                    {run.taskName}
+                  </span>
+                </Tooltip>{' '}
                 <span className="font-normal text-sm text-foreground-tertiary tabular-nums">
                   {formatRunWhen(run.startedAt, t)}
                 </span>
@@ -427,12 +462,12 @@ export function RunProcessDialog({ run, onClose }: { run: AgentTaskRunListItem |
           </DialogDescription>
         </DialogHeader>
         {data ? (
-          <ol className="flex min-h-0 flex-col gap-1.5 overflow-y-auto rounded-lg border border-border bg-muted/40 px-3 py-2.5 text-xs leading-5 select-text">
+          <ol className="flex min-h-0 min-w-0 flex-1 flex-col gap-1.5 overflow-y-auto overscroll-contain rounded-lg border border-border bg-muted/40 px-3 py-2.5 text-xs leading-5 select-text">
             {lines.map((line, index) => (
               <li
                 key={index}
                 className={cn(
-                  'break-words whitespace-pre-wrap',
+                  'min-w-0 shrink-0 wrap-anywhere whitespace-pre-wrap',
                   line.tone === 'mono' && 'font-mono',
                   line.tone === 'error' && 'font-mono text-error'
                 )}>
@@ -446,7 +481,7 @@ export function RunProcessDialog({ run, onClose }: { run: AgentTaskRunListItem |
           </p>
         )}
         <DialogFooter>
-          <Button variant="outline" onClick={onClose}>
+          <Button ref={closeButtonRef} variant="outline" onClick={onClose}>
             {t('common.close')}
           </Button>
         </DialogFooter>
